@@ -8,6 +8,7 @@
 //
 // LEO 端機器對機器（HMAC，免 JWT）:
 //   GET  /internal/v1/repush-queue?book=          — 領取補推請求（requested → picked）
+//   GET  /B/:bookCode/internal/closed-through     — 唯讀:這本帳關帳到哪天(進貨月結更正 / 作廢前問;簽章同 verifySignedGet)
 //   POST /internal/v1/repush-ack                  — 回報結果 { id, ok, note }
 
 'use strict';
@@ -20,6 +21,8 @@ const bookCode = require('../utils/bookCode');
 const asyncHandler = require('../utils/asyncHandler');
 const hmac = require('../utils/hmac');
 const recon = require('../reconcileCron');
+const { helpers: postingHelpers } = require('./posting');
+const { toYmd } = postingHelpers;
 
 const router = express.Router();
 
@@ -207,6 +210,21 @@ router.get('/internal/v1/repush-queue', asyncHandler(async (req, res) => {
     [bookRes.rows[0].id]
   );
   res.json({ items: picked.rows });
+}));
+
+// GET /B/:bookCode/internal/closed-through — 唯讀,不寫任何表、不需要登入。
+// 簽章:X-Timestamp + X-Signature: sha256=hex(HMAC(secret, "<ts>.<req.originalUrl>")),時間窗 ±5 分鐘(同 verifySignedGet)。
+// 200 { closed_through: 'YYYY-MM-DD' | null }(null = 沒關帳);簽章錯 / 過期 / 沒設密鑰 → 401 { error };帳本不存在或已關閉 → 404 { error }。
+// 先驗簽章再查帳本,沒簽章的人分不出帳本存不存在。日期用 toYmd(本地年月日,不用 toISOString,台北不會少一天)。
+router.get('/B/:bookCode/internal/closed-through', asyncHandler(async (req, res) => {
+  const v = verifySignedGet(req);
+  if (!v.valid) return res.status(401).json({ error: v.reason });
+
+  const code = String(req.params.bookCode || '').toUpperCase();
+  if (!bookCode.isValidFormat(code)) return res.status(400).json({ error: '帳本代碼格式不對' });
+  const r = await query(`SELECT closed_through FROM books WHERE code = $1 AND is_active = TRUE`, [code]);
+  if (r.rows.length === 0) return res.status(404).json({ error: '找不到這個帳本' });
+  res.json({ closed_through: toYmd(r.rows[0].closed_through) });
 }));
 
 // Phase 2 (R3 + 狀態機補完)：LEO 端輪詢詢問一批 external_id 的最終狀態
