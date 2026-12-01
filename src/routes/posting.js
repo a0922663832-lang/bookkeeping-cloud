@@ -1003,8 +1003,8 @@ router.post('/B/:bookCode/internal/posting', loadOpen, asyncHandler(async (req, 
 // 來源單據「修改 / 作廢」後的雲端跟進：
 //   1. base 還掛在待審 → 退回（review_note 標 superseded）
 //   2. base 已入帳且未沖銷 → 自動反向沖銷（單式、composite、reclassify 1:N 都支援,走 reverseJournalRow）
-//   3. action='replace' → 新版本（new_external_id 帶 @v2）永遠進待審 —
-//      改過的單一律人工核，不走 auto（N7 同精神）
+//   3. action='replace' → 新版本（new_external_id 帶 @v2）照 resolvePostingMode(來源, event_type) 走:
+//      auto 直接入帳(同一個 transaction,新版失敗原單不沖)、review / 取不到事件類型 → 進待審(第 4 包 F)
 //   4. base 在待審與分錄都查無 → 409 base_not_found(R2:base 可能還在來源端退避重試,
 //      先回 200 會讓作廢 / 改單變成 no-op,base 晚到就留在帳上)。來源端看到非 2xx 會自己重試。
 // 冪等：replace 以 new_external_id 判重；void 重送時 base 已沖銷 → idempotent
@@ -1032,6 +1032,12 @@ router.post('/B/:bookCode/internal/supersede', loadOpen, asyncHandler(async (req
   const { external_source, base_external_id, action, reason, event_id,
           new_external_id, proposed_journal, payload, invoices } = b;
   const triggeredEmpId = readTriggeredEmpId(b, payload);
+  // 改單新版的入帳方式(第 4 包 F):用來源 + 事件類型查 resolvePostingMode。
+  // 事件類型只認「這次請求自己帶的」頂層 event_type、或 payload.event_type(原單的待審 / 分錄沒存事件類型,查不回來)。
+  // 暫定:兩個都沒帶 → 取不到 → 維持舊做法(新版進待審),不去猜。
+  const supEventType = (typeof b.event_type === 'string' && b.event_type)
+    || (payload && typeof payload === 'object' && typeof payload.event_type === 'string' && payload.event_type)
+    || null;
 
   if (!external_source || !base_external_id) {
     const body = { error: '缺少來源代號或原單代號' };
@@ -1072,6 +1078,7 @@ router.post('/B/:bookCode/internal/supersede', loadOpen, asyncHandler(async (req
   try {
     result = await withTransaction(async (client) => {
       const out = { reversed_journal_id: null, rejected_pending_id: null, new_pending_id: null, idempotent: false };
+      let newMode = 'review';
 
       // 冪等（replace）：新版本已收過 → 直接回
       if (action === 'replace') {
@@ -1159,17 +1166,51 @@ router.post('/B/:bookCode/internal/supersede', loadOpen, asyncHandler(async (req
         }
       }
 
-      // 3. replace → 新版本永遠進待審(存之前先驗,錯的單 422)
+      // 3. replace → 新版本照「來源 + 事件類型」的設定走(第 4 包 F;以前永遠進待審)
+      //    auto → 直接入帳(跟 /internal/posting 的直接入帳同一套:insertJournalFromProposed → 守恆檢查、科目 / 帳戶找不到 → 422)
+      //    review(或取不到事件類型、或設成 manual)→ 進待審,跟以前一樣
+      //    整段跟上面的「退回待審 / 沖掉原單」在同一個 transaction:新版入帳失敗丟 422,整包 ROLLBACK,原單不會被沖掉。
       if (action === 'replace') {
-        await precheckProposed(client, req.book.id, proposed_journal);
-        // Y7(§4.2):新版的發票(頂層 invoices 優先、沒有才用 payload.invoices)存進待審 payload,核准時寫入
-        const insP = await client.query(
-          `INSERT INTO pending_journals (book_id, external_source, external_id, event_id, payload, proposed_journal, status)
-           VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, 'pending') RETURNING id`,
-          [req.book.id, external_source, new_external_id, event_id || null,
-           JSON.stringify(payloadForStore(payload, triggeredEmpId, invoices)), JSON.stringify(proposed_journal)]
-        );
-        out.new_pending_id = insP.rows[0].id;
+        // 原單這一次真的被「退回待審」或「沖掉」才准直接入帳。拿已經被沖過 / 退回過的舊版當原單
+        // (例:v2 還在帳上,卻拿 v1 當原單送 v3)→ 這次什麼都沒沖,直接入帳會跟 v2 重複 → 一律進待審給人看(第 4 包驗收乙發現)
+        const baseLiveNow = !!(out.rejected_pending_id || out.reversed_journal_id);
+        const mode = (supEventType && baseLiveNow) ? resolvePostingMode(req.book, external_source, supEventType) : 'review';
+        if (mode === 'auto') {
+          newMode = 'auto';
+          const pj = await client.query(
+            `INSERT INTO pending_journals (book_id, external_source, external_id, event_id, payload, proposed_journal, status)
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, 'auto_posted') RETURNING id`,
+            [req.book.id, external_source, new_external_id, event_id || null,
+             JSON.stringify(payloadWithTrigger(payload, triggeredEmpId)), JSON.stringify(proposed_journal)]
+          );
+          const inserted = await insertJournalFromProposed(
+            client, req.book.id, proposed_journal,
+            external_source, new_external_id, SYSTEM_BOT_USER_ID, true, triggeredEmpId, null
+          );
+          await client.query(
+            `UPDATE pending_journals SET resulting_journal_id = $1, reviewed_at = NOW() WHERE id = $2`,
+            [inserted.journal.id, pj.rows[0].id]
+          );
+          // 新版的發票(同 /internal/posting:頂層 invoices 優先、沒有才用 payload.invoices)直接寫入
+          if (Array.isArray(invoices) && invoices.length > 0) {
+            await writeInvoices(client, req.book.id, inserted.journal.id, invoices);
+          } else if (payload && Array.isArray(payload.invoices) && payload.invoices.length > 0) {
+            await writeInvoices(client, req.book.id, inserted.journal.id, payload.invoices);
+          }
+          out.new_pending_id = pj.rows[0].id;
+          out.new_journal_id = inserted.journal.id;
+        } else {
+          await precheckProposed(client, req.book.id, proposed_journal);
+          // Y7(§4.2):新版的發票(頂層 invoices 優先、沒有才用 payload.invoices)存進待審 payload,核准時寫入
+          const insP = await client.query(
+            `INSERT INTO pending_journals (book_id, external_source, external_id, event_id, payload, proposed_journal, status)
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, 'pending') RETURNING id`,
+            [req.book.id, external_source, new_external_id, event_id || null,
+             JSON.stringify(payloadForStore(payload, triggeredEmpId, invoices)), JSON.stringify(proposed_journal)]
+          );
+          out.new_pending_id = insP.rows[0].id;
+        }
+        out.new_mode = newMode;
       }
 
       return out;
@@ -1183,6 +1224,77 @@ router.post('/B/:bookCode/internal/supersede', loadOpen, asyncHandler(async (req
 
   await logWebhookInbound(req, req.book.id, hmacValid, 200, result);
   res.status(200).json({ ok: true, ...result });
+}));
+
+// ============================================================================
+// POST /B/:bookCode/internal/ledger-check — 開關前檢查(訂金預收第 4 包;主系統打開「新做法」前呼叫)
+// 唯讀:只 SELECT,不寫任何表(連 webhook_logs_inbound 都不寫)。驗證跟 /internal/posting 同一套(HMAC v2 / 共用 token)。
+// request:{ subject_codes:[…], account_names:[…], posting_modes:[{source, event_type}] },每個陣列最多 50 項
+// response:{ book_code, subjects:{code:{exists,active,parent_type,name}}, accounts:{name:{exists,active}},
+//            posting_modes:{'source.event_type': resolvePostingMode 的結果原樣} }
+// 帳本不存在 / 已關閉 → loadOpen 原本的回應(404)
+// ============================================================================
+const LEDGER_CHECK_MAX = 50;
+router.post('/B/:bookCode/internal/ledger-check', loadOpen, asyncHandler(async (req, res) => {
+  if (hmac.isConfigured()) {
+    const r = hmac.verifyRequest(req.headers, req.rawBody || '', req.method, req.path);
+    if (!r.valid) return res.status(401).json({ error: r.reason });
+  } else if (SHARED_POSTING_TOKEN) {
+    if (req.headers['x-posting-token'] !== SHARED_POSTING_TOKEN) {
+      return res.status(401).json({ error: 'invalid or missing X-Posting-Token' });
+    }
+  } else if (!hmac.allowUnsigned()) {
+    return res.status(401).json({ error: hmac.NOT_CONFIGURED_REASON });
+  }
+
+  const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  const pick = (v, what) => {
+    if (v === undefined || v === null) return [];
+    if (!Array.isArray(v)) throw httpError(400, `${what}要用清單的格式送`);
+    if (v.length > LEDGER_CHECK_MAX) throw httpError(400, `${what}一次最多查 ${LEDGER_CHECK_MAX} 項`);
+    return v;
+  };
+  const codes = pick(b.subject_codes, '科目代號');
+  const names = pick(b.account_names, '帳戶名稱');
+  const modes = pick(b.posting_modes, '入帳方式');
+  for (const c of codes) if (typeof c !== 'string' || c.length > 50) throw httpError(400, '科目代號要是文字(最多 50 字)');
+  for (const n of names) if (typeof n !== 'string' || n.length > 100) throw httpError(400, '帳戶名稱要是文字(最多 100 字)');
+  for (const m of modes) {
+    if (!m || typeof m !== 'object' || typeof m.source !== 'string' || typeof m.event_type !== 'string'
+        || m.source.length > 30 || m.event_type.length > 100) {
+      throw httpError(400, '入帳方式每一項都要帶來源和事件類型(文字)');
+    }
+  }
+
+  const out = { book_code: req.book.code, subjects: {}, accounts: {}, posting_modes: {} };
+  if (codes.length > 0) {
+    const sr = await query(
+      `SELECT code, name, parent_type, is_active FROM subjects WHERE book_id = $1 AND code = ANY($2::text[])`,
+      [req.book.id, codes]
+    );
+    const byCode = new Map(sr.rows.map(r => [r.code, r]));
+    for (const c of codes) {
+      const r = byCode.get(c);
+      out.subjects[c] = r
+        ? { exists: true, active: r.is_active === true, parent_type: r.parent_type, name: r.name }
+        : { exists: false, active: false, parent_type: null, name: null };
+    }
+  }
+  if (names.length > 0) {
+    const ar = await query(
+      `SELECT name, is_active FROM ag_accounts WHERE book_id = $1 AND name = ANY($2::text[])`,
+      [req.book.id, names]
+    );
+    const byName = new Map(ar.rows.map(r => [r.name, r]));
+    for (const n of names) {
+      const r = byName.get(n);
+      out.accounts[n] = r ? { exists: true, active: r.is_active === true } : { exists: false, active: false };
+    }
+  }
+  for (const m of modes) {
+    out.posting_modes[`${m.source}.${m.event_type}`] = resolvePostingMode(req.book, m.source, m.event_type);
+  }
+  res.status(200).json(out);
 }));
 
 // ============================================================================

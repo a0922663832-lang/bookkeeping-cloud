@@ -20,7 +20,10 @@
 const crypto = require('crypto');
 
 const BASE = process.env.SMOKE_BASE || 'http://localhost:3001';
-const BOOK = 'NEST0099';
+// SMOKE_PREPAID=1 → 訂金預收案例,只打 NEST0098(見 prepaid());沒設 → 照舊打 NEST0099
+const PREPAID = process.env.SMOKE_PREPAID === '1';
+const BOOK = PREPAID ? 'NEST0098' : 'NEST0099';
+if (!['NEST0098', 'NEST0099'].includes(BOOK) || (PREPAID && BOOK !== 'NEST0098')) { console.log('拒跑:帳本代碼不對'); process.exit(2); }
 const B = `/B/${BOOK}`;
 const SECRET = process.env.WEBHOOK_HMAC_SECRET || '';
 const TS = Date.now();
@@ -596,6 +599,181 @@ async function round2() {
   }
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// 訂金預收(第 4 包 G):規格 docs/money/訂金與年菜_預收訂金_規格_v0.1.md 附錄 A 的 14 種事件 + 期初
+//   只在 SMOKE_PREPAID=1 時跑,而且只打測試帳本 NEST0098(4408 = t5)。這個模式下完全不跑上面的 A–G / 第二輪(那些是打 NEST0099 的)。
+//   跑法(在雲端 app 容器裡;打 harness 或已部署的新版,因為改單案例要 F、開頭要 ledger-check):
+//     docker exec -i -e SMOKE_PREPAID=1 -e SMOKE_BASE=http://127.0.0.1:3999 -e SMOKE_EMP=<員工編號> -e SMOKE_PIN=<PIN> bookkeeping-cloud-app node - < scripts/smoke_golden.js
+//   帳號要是 NEST0098 的成員(讀餘額與沖銷要登入)。
+//   送的內容 = 附錄 A 的「送出去的內容」,直接組 body(不依賴主系統程式);每一步比對「這一步造成的變動」:
+//     4 個帳戶餘額(GET accounts)+ 5 個科目的帶號合計(GET reports/range,口徑 = 報表本身)。
+//   自清:跑完把送進去的分錄全沖掉,最後驗所有數字回到開跑前。
+// ════════════════════════════════════════════════════════════════════════════
+const PP_ACC = { safe: '訂金保險箱', drawer: '收銀抽屜', owner: '老闆保管現金', bank: '彰化品圓' };
+const PP_SUBJ = ['4408', '4101', '4110', '4198', '7101'];
+const PP_KEYS = ['safe', 'drawer', 'owner', 'bank', 'c4408', 'c4101', 'c4110', 'c4198', 'c7101'];
+let ppBaseline = null;
+
+async function ppSnap() {
+  const s = Object.fromEntries(PP_KEYS.map((k) => [k, 0]));
+  const acc = (await call('GET', `${B}/accounts?include_inactive=1`)).data.accounts || [];
+  for (const [k, name] of Object.entries(PP_ACC)) {
+    const a = acc.find((x) => x.name === name);
+    if (!a) throw new Error(`帳戶「${name}」不存在`);
+    s[k] = n(a.current_balance);
+  }
+  for (const c of PP_SUBJ) {
+    const r = await call('GET', `${B}/reports/range?from=2020-01-01&to=2099-12-31&subject_code=${c}`);
+    if (r.status !== 200) throw new Error(`讀 ${c} 合計失敗:${r.status}`);
+    s['c' + c] = n(r.data.total);
+  }
+  return s;
+}
+const ppDiff = (a, b) => Object.fromEntries(PP_KEYS.map((k) => [k, n(b[k]) - n(a[k])]));
+const ppFmt = (o) => PP_KEYS.filter((k) => o[k]).map((k) => `${k}${o[k] > 0 ? '+' : ''}${o[k]}`).join(' ') || '(全 0)';
+
+async function prepaid() {
+  if (BOOK !== 'NEST0098') { ng('保險絲', `帳本代碼是 ${BOOK},訂金預收案例只准打 NEST0098`); return; }
+  const today = todayTaipei();
+  const ACT = 'SMOKE';
+  const ext = (tag) => `smoke:pp:${TS}:${tag}`;
+  const acct = (name, amount) => ({ kind: 'account', account_ref: name, amount });
+  const subj = (code, amount) => ({ kind: 'subject', subject_code: code, amount });
+  const comp = (summary, legs) => ({ date: today, type: 'composite', summary: `[smoke ${summary}]`, legs: legs.map((l, i) => ({ leg_no: i + 1, ...l })) });
+  const post = async (source, id, eventType, journal) => {
+    const r = await pushPosting({ external_source: source, external_id: id, event_type: eventType, event_id: `smoke.${id}`, triggered_by_emp_id: ACT, payload: { smoke: true }, proposed_journal: journal });
+    const jid = journalIdOf(r); if (jid) cleanup.push(jid);
+    return r;
+  };
+  const paid = (tag, amount, accName) => post('leo_inline', ext(tag + '#paid'), 'deposit_paid',
+    { date: today, type: 'income', amount, subject_code: '4408', transfer_in_account_ref: accName, summary: `[smoke 收訂金 ${tag}]` });
+  const shift = (tag, legs) => post('leo_pos', ext(`shift:${tag}`), 'pos_shift_settled', comp(`收班 ${tag}`, legs));
+
+  // ── 開跑前檢查:帳本設定要對(用新端點 ledger-check 讀回) ──
+  const bk = await call('GET', B);
+  if (!(bk.status === 200 && ['owner', 'admin', 'editor'].includes(bk.data.my_role))) { ng('NEST0098 角色', bk.data); return; }
+  const lc = await call('POST', `${B}/internal/ledger-check`, {
+    subject_codes: ['4408', '4101', '4110', '4198', '7101', '7301'],
+    account_names: Object.values(PP_ACC),
+    posting_modes: [['leo_inline', 'deposit_paid'], ['leo_inline', 'deposit_refunded'], ['leo_inline', 'deposit_opening'], ['leo_pos', 'pos_shift_settled'], ['leo_pos', 'pos_deposit_offset'], ['leo_pos', 'pos_deposit_offset_return'],
+      ['leo_pos', 'takeout_deposit_recognized'], ['leo_pos', 'pos_safe_withdrawal']].map(([source, event_type]) => ({ source, event_type })),
+  }, { signed: true, token: '' });
+  if (lc.status !== 200) { ng('ledger-check 端點可用', `回 ${lc.status}(要打 harness 或已部署新版):${JSON.stringify(lc.data).slice(0, 200)}`); return; }
+  let pre = true;
+  for (const [c, t] of [['4408', 't5'], ['4101', 't1'], ['4110', 't1'], ['4198', 't1'], ['7101', 't5'], ['7301', 't4']]) {
+    const s = lc.data.subjects[c]; const g = !!s && s.exists && s.active && s.parent_type === t;
+    if (!g) pre = false; check(g, `前置:科目 ${c} = ${t}`, s);
+  }
+  for (const name of Object.values(PP_ACC)) {
+    const a = lc.data.accounts[name]; const g = !!a && a.exists && a.active;
+    if (!g) pre = false; check(g, `前置:帳戶「${name}」存在且啟用`, a);
+  }
+  for (const [k, m] of Object.entries(lc.data.posting_modes)) {
+    if (m !== 'auto') pre = false; check(m === 'auto', `前置:${k} 入帳方式 = auto`, m);
+  }
+  if (!pre) { ng('開跑前檢查沒過', '不送任何分錄'); return; }
+  const closed = (bk.data.book || {}).closed_through; check(!closed, '前置:沒有關帳日', closed);
+
+  ppBaseline = await ppSnap();
+  // 每一步:送 → 讀回 → 比對「這一步造成的變動」
+  const step = async (no, title, expect, fn) => {
+    const before = await ppSnap();
+    const rs = await fn();
+    for (const r of [].concat(rs)) if (![200, 201].includes(r.status)) { ng(`${no} ${title}:送出狀態`, { status: r.status, data: r.data }); }
+    const d = ppDiff(before, await ppSnap());
+    const want = Object.fromEntries(PP_KEYS.map((k) => [k, expect[k] || 0]));
+    check(PP_KEYS.every((k) => d[k] === want[k]), `${no} ${title} → ${ppFmt(want)}`, { 預期: ppFmt(want), 實際: ppFmt(d) });
+  };
+  const supersedeReplace = (base, newId, journal) => pushSupersede({
+    external_source: 'leo_inline', base_external_id: base, action: 'replace', reason: 'smoke 改單', event_type: 'deposit_paid',
+    event_id: `smoke.sup.${newId}`, new_external_id: newId, proposed_journal: journal, payload: { smoke: true } });
+  const supersedeVoid = (source, base) => pushSupersede({ external_source: source, base_external_id: base, action: 'void', reason: 'smoke 作廢', event_id: `smoke.void.${base}` });
+
+  await step('期初', '開帳時有效訂金總額 10,000', { c4408: 10000, c7101: -10000 },
+    () => post('leo_inline', ext('opening'), 'deposit_opening', comp('期初', [subj('4408', 10000), subj('7101', -10000)])));
+  await step('1', '收現金訂金 1,000', { safe: 1000, c4408: 1000 }, () => paid('A', 1000, PP_ACC.safe));
+  await step('2', '收轉帳訂金 3,000(彰化品圓)', { bank: 3000, c4408: 3000 }, () => paid('B', 3000, PP_ACC.bank));
+  await step('3', '改單 1,000 → 2,000(改單新版直接入帳,F)', { safe: 1000, c4408: 1000 }, async () => {
+    const r = await supersedeReplace(ext('A#paid'), ext('A#paid@v2'),
+      { date: today, type: 'income', amount: 2000, subject_code: '4408', transfer_in_account_ref: PP_ACC.safe, summary: '[smoke 改單 A v2]' });
+    check(r.status === 200 && r.data.new_mode === 'auto' && !!r.data.new_journal_id, '3 改單回應:新版直接入帳(new_mode = auto)', r.data);
+    if (r.data.new_journal_id) cleanup.push(r.data.new_journal_id);
+    return r;
+  });
+  await step('4前置', '再收現金訂金 1,000(給折抵用)', { safe: 1000, c4408: 1000 }, () => paid('C', 1000, PP_ACC.safe));
+  await step('4', '餐費 5,000 折抵 1,000 付現 4,000', { drawer: 4000, c4408: -1000, c4101: 5000 }, async () => [
+    await post('leo_pos', ext('offset1'), 'pos_deposit_offset', comp('折抵', [subj('4408', -1000), subj('4101', 1000)])),
+    await shift('S1', [acct(PP_ACC.drawer, 4000), subj('4101', 4000)]),
+  ]);
+  await step('5', '整單退款(折抵還回 + 退現金)', { drawer: -4000, c4408: 1000, c4101: -5000 }, async () => [
+    await post('leo_pos', ext('offset1r'), 'pos_deposit_offset_return', comp('折抵還回', [subj('4101', -1000), subj('4408', 1000)])),
+    await shift('S2', [acct(PP_ACC.drawer, -4000), subj('4101', -4000)]),
+  ]);
+  await step('6前置', '收現金訂金 1,000', { safe: 1000, c4408: 1000 }, () => paid('F', 1000, PP_ACC.safe));
+  await step('6', '全退 1,000(現金)', { drawer: -1000, c4408: -1000 }, () => post('leo_inline', ext('F#refund'), 'deposit_refunded', comp('全退', [acct(PP_ACC.drawer, -1000), subj('4408', -1000)])));
+  await step('7前置', '收轉帳訂金 3,000', { bank: 3000, c4408: 3000 }, () => paid('G', 3000, PP_ACC.bank));
+  await step('7', '退 2,000、沒收 1,000(轉帳退)', { bank: -2000, c4408: -3000, c4198: 1000 },
+    () => post('leo_inline', ext('G#refund'), 'deposit_refunded', comp('退+沒收', [acct(PP_ACC.bank, -2000), subj('4408', -3000), subj('4198', 1000)])));
+  await step('8前置', '收轉帳訂金 3,000', { bank: 3000, c4408: 3000 }, () => paid('H', 3000, PP_ACC.bank));
+  await step('8', '轉保留 2,000、沒收 1,000', { c4408: -1000, c4198: 1000 },
+    () => post('leo_inline', ext('H#credit'), 'deposit_refunded', comp('轉保留+沒收', [subj('4408', -1000), subj('4198', 1000)])));
+  await step('9前置', '收現金訂金 1,000(打錯)', { safe: 1000, c4408: 1000 }, () => paid('I', 1000, PP_ACC.safe));
+  await step('9', '作廢(supersede void)', { safe: -1000, c4408: -1000 }, () => supersedeVoid('leo_inline', ext('I#paid')));
+  await step('10前置', '收年菜現金訂金 1,000', { safe: 1000, c4408: 1000 }, () => paid('J', 1000, PP_ACC.safe));
+  await step('10', '年菜 7,500 取餐:訂金轉收入 + 尾款現金 6,500', { drawer: 6500, c4408: -1000, c4110: 7500 }, async () => [
+    await post('leo_pos', ext('rec1'), 'takeout_deposit_recognized', comp('取餐轉收入', [subj('4408', -1000), subj('4110', 1000)])),
+    await shift('S3', [acct(PP_ACC.drawer, 6500), subj('4110', 6500)]),
+  ]);
+  await step('11', '取餐更正(supersede void 第 10 筆的訂金轉收入)', { c4408: 1000, c4110: -1000 }, () => supersedeVoid('leo_pos', ext('rec1')));
+  await step('12前置', '收年菜現金訂金 1,500', { safe: 1500, c4408: 1500 }, () => paid('K', 1500, PP_ACC.safe));
+  await step('12', '年菜退多收 500(現金)', { drawer: -500, c4408: -500 },
+    () => post('leo_inline', ext('K#excess'), 'deposit_refunded', comp('退多收', [acct(PP_ACC.drawer, -500), subj('4408', -500)])));
+  await step('13前置', '收年菜現金訂金 1,000', { safe: 1000, c4408: 1000 }, () => paid('L', 1000, PP_ACC.safe));
+  await step('13', '沒來取、訂金沒收轉年菜收入', { c4408: -1000, c4110: 1000 },
+    () => post('leo_pos', ext('rec2'), 'takeout_deposit_recognized', comp('沒來取沒收', [subj('4408', -1000), subj('4110', 1000)])));
+  await step('14', '保險箱取出 5,000(單式 transfer 7301)', { safe: -5000, owner: 5000 }, () => post('leo_pos', ext('withdraw'), 'pos_safe_withdrawal',
+    { date: today, type: 'transfer', amount: 5000, subject_code: '7301', transfer_out_account_ref: PP_ACC.safe, transfer_in_account_ref: PP_ACC.owner, summary: '[smoke 保險箱取出]' }));
+
+  // ── 負面案例:該擋的要擋、不能留下任何痕跡 ──
+  const nSnap = await ppSnap();
+  let r = await post('leo_pos', ext('neg1'), 'pos_deposit_offset', comp('不平', [subj('4408', -1000), subj('4101', 900)]));
+  check(r.status === 422, 'N1 複式單不平 → 422', r.data);
+  r = await paid('NX', 100, '不存在的帳戶_smoke');
+  check(r.status === 422, 'N2 帳戶不存在 → 422', r.data);
+  r = await post('leo_inline', ext('neg3'), 'deposit_paid', { date: today, type: 'income', amount: 100, subject_code: '9999', transfer_in_account_ref: PP_ACC.safe });
+  check(r.status === 422, 'N3 科目不存在 → 422', r.data);
+  r = await supersedeVoid('leo_inline', ext('never-sent#paid'));
+  check(r.status === 409, 'N4 作廢沒送過的單 → 409', r.data);
+  r = await paid('A', 1000, PP_ACC.safe);   // 同一個單號再送
+  check(r.status === 200 && r.data.idempotent === true, 'N5 同單號再送 → 不重複(idempotent)', r.data);
+  const dd5 = ppDiff(nSnap, await ppSnap());
+  check(PP_KEYS.every((k) => dd5[k] === 0), 'N1–N5 沒留下任何痕跡(數字全不變)', ppFmt(dd5));
+  // N6:改單新版入帳失敗 → 舊的不能被沖掉(F 的交易邊界)
+  await paid('M', 700, PP_ACC.safe);
+  const m0 = await ppSnap();
+  r = await supersedeReplace(ext('M#paid'), ext('M#paid@v2'),
+    { date: today, type: 'income', amount: 900, subject_code: '4408', transfer_in_account_ref: '不存在的帳戶_smoke', summary: '[smoke 壞的新版]' });
+  check(r.status === 422, 'N6 改單新版帳戶不存在 → 422', r.data);
+  const dd6 = ppDiff(m0, await ppSnap());
+  check(PP_KEYS.every((k) => dd6[k] === 0), 'N6 舊的沒被沖掉(數字全不變)', ppFmt(dd6));
+  // N7:同一個改單重送不重複
+  const r7a = await supersedeReplace(ext('M#paid'), ext('M#paid@v3'),
+    { date: today, type: 'income', amount: 800, subject_code: '4408', transfer_in_account_ref: PP_ACC.safe, summary: '[smoke 改單 M v3]' });
+  if (r7a.data.new_journal_id) cleanup.push(r7a.data.new_journal_id);
+  const m1 = await ppSnap();
+  const r7b = await supersedeReplace(ext('M#paid'), ext('M#paid@v3'),
+    { date: today, type: 'income', amount: 800, subject_code: '4408', transfer_in_account_ref: PP_ACC.safe, summary: '[smoke 改單 M v3]' });
+  check(r7a.status === 200 && r7b.status === 200 && r7b.data.idempotent === true, 'N7 同一個改單新版重送 → idempotent', { a: r7a.data, b: r7b.data });
+  const dd7 = ppDiff(m1, await ppSnap());
+  check(PP_KEYS.every((k) => dd7[k] === 0), 'N7 重送沒有重複入帳 / 重複沖(數字全不變)', ppFmt(dd7));
+}
+
+async function prepaidFinal() {
+  if (!ppBaseline) return;
+  const d = ppDiff(ppBaseline, await ppSnap());
+  check(PP_KEYS.every((k) => d[k] === 0), '自清後所有帳戶與科目數字回到開跑前', ppFmt(d));
+}
+
 const reverse2 = (id, reason) => call('POST', `${B}/journals/${id}/reverse`, { reason });
 
 async function selfClean() {
@@ -606,14 +784,25 @@ async function selfClean() {
   // 作廢測試原單(S2)若還在 → supersede 已處理;待審的 smoke 單會留在「已退回 / 已核准」
 }
 
-main()
+async function prepaidMain() {
+  if (!SECRET) { console.log('容器裡沒有簽章密鑰 —— 中止'); process.exit(2); }
+  const login = await call('POST', '/auth/login', { emp_id: process.env.SMOKE_EMP, pin: process.env.SMOKE_PIN }, { token: '' });
+  TOKEN = login.data.token || '';
+  if (!TOKEN) { console.log('登入失敗:', login.status, login.data.error); process.exit(2); }
+  ok('登入');
+  await prepaid();
+}
+
+(PREPAID ? prepaidMain() : main())
   .catch((e) => ng('腳本例外', e.stack || String(e)))
-  .then(() => (TOKEN ? round2() : null))
+  .then(() => (TOKEN && !PREPAID ? round2() : null))
   .catch((e) => ng('第二輪腳本例外', e.stack || String(e)))
   .then(selfClean)
+  .then(() => (PREPAID && TOKEN ? prepaidFinal() : null))
+  .catch((e) => ng('自清後檢查例外', e.stack || String(e)))
   .finally(() => {
     console.log('==========================================');
-    console.log(` 記帳雲黃金案例 ${BOOK} @ ${BASE}`);
+    console.log(` 記帳雲黃金案例 ${BOOK}${PREPAID ? '(訂金預收)' : ''} @ ${BASE}`);
     console.log('==========================================');
     console.log(lines.join('\n'));
     console.log('==========================================');
